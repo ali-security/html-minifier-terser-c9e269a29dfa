@@ -4366,6 +4366,99 @@ test('minify Content-Security-Policy', async () => {
   expect(await minify(input)).toBe(input);
 });
 
+test('linear-time processing on crafted inputs without ReDoS backtracking', async () => {
+  const maxDurationMs = 1000;
+
+  async function expectFast(input, options = {}, shouldThrow = false) {
+    const start = Date.now();
+    if (shouldThrow) {
+      await expect(minify(input, options)).rejects.toThrow(/Parse Error/);
+    } else {
+      await minify(input, options);
+    }
+    expect(Date.now() - start).toBeLessThan(maxDurationMs);
+  }
+
+  // https://github.com/terser/html-minifier-terser/issues/252
+  // An end tag that is never closed is kept as written with what follows, rather than a parse error
+  await expectFast('<script>' + '</script'.repeat(500));
+  await expectFast('<img srcset="a' + ' '.repeat(30000) + 'b">');
+  await expectFast('<img srcset="a' + ' '.repeat(30000) + 'b">', { normalizeAttributeValues: false });
+  await expectFast('<script type="a' + ' '.repeat(30000) + 'b"></script>');
+  await expectFast('</' + 'a'.repeat(40000));
+  await expectFast('<p>a' + ' '.repeat(60000) + 'b</p>');
+  await expectFast('<meta name="viewport" content="' + '1'.repeat(60000) + '">');
+  await expectFast('<meta name="viewport" content="a' + ' '.repeat(60000) + 'b">');
+  await expectFast('<script><!--\na' + '\n'.repeat(40000) + 'b</script>', { minifyJS: true });
+  await expectFast('<b> '.repeat(4000) + ' </b>'.repeat(4000), { collapseWhitespace: true });
+  await expectFast('<!--[if IE]>' + ' '.repeat(60000) + 'x-->', { processConditionalComments: true });
+
+  // Additional whitespace / regex backtracking cases
+  await expectFast('<a href="a' + ' '.repeat(50000) + 'b">x</a>', { ignoreCustomFragments: [] });
+  await expectFast('<div style="a' + ' '.repeat(40000) + 'b;"></div>', { ignoreCustomFragments: [] });
+  await expectFast('<p>a' + ' '.repeat(15000) + '\n' + ' '.repeat(15000) + 'b</p>', {
+    collapseWhitespace: true,
+    preserveLineBreaks: true,
+    ignoreCustomFragments: []
+  });
+  await expectFast('<p>' + '\u00A0'.repeat(30000) + '</p>', {
+    collapseWhitespace: true,
+    ignoreCustomFragments: []
+  });
+  await expectFast('<p>a' + '\u00A0'.repeat(30000) + 'b<!-- c -->d</p>', {
+    collapseWhitespace: true,
+    removeComments: true,
+    ignoreCustomFragments: []
+  });
+  await expectFast('<style>url(' + ' '.repeat(1500) + 'x</style>', {
+    minifyCSS: true,
+    minifyURLs: 'https://example.com/',
+    ignoreCustomFragments: []
+  });
+  await expectFast('<p>a' + ' '.repeat(60000) + 'b<% a %></p>');
+  await expectFast('<p>' + '<%'.repeat(100000) + '</p>', {}, true);
+  await expectFast('<link rel="stylesheet" media="screen' + ' '.repeat(40000) + 'x">', {
+    minifyCSS: true,
+    ignoreCustomFragments: []
+  });
+
+  // Opening delimiters of one kind of custom fragment where the other kind has a closing one
+  await expectFast('?>' + '<?'.repeat(100000) + '<% a %>', {}, true);
+  // Each end tag of deeply nested markup used to walk back over all those before it
+  await expectFast('<div> a '.repeat(4000) + 'x' + ' </div>'.repeat(4000), { collapseWhitespace: true });
+  // Text in inline elements used to be checked from its start each time
+  await expectFast('<p>' + ('a'.repeat(100) + '<b></b>').repeat(10000) + '</p>', { collapseWhitespace: true });
+  // Where lines are broken, each entry is matched against `endTag`
+  await expectFast('</' + 'a'.repeat(40000), { maxLineLength: 100 });
+}, 60000);
+
+test('linear-time processing keeps the output as it was', async () => {
+  // White space around `,` in `srcset` separates candidates, while a `,` alone may be part of a URL
+  expect(await minify('<img srcset="a.png 1x , b,c.png  2x,\n d.png 100w">')).toBe('<img srcset="a.png, b,c.png 2x, d.png 100w">');
+  expect(await minify('<script type=" text/javascript ;  charset=utf-8 "></script>')).toBe('<script type="text/javascript;charset=utf-8"></script>');
+  expect(await minify('<meta name="viewport" content="width = device-width, initial-scale = 1.0, maximum-scale = 1.50">'))
+    .toBe('<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1.5">');
+  expect(await minify('<p style="color: red  ;">x</p>')).toBe('<p style="color: red;">x</p>');
+  expect(await minify('<p>\u00A0 a \u00A0</p>', { collapseWhitespace: true })).toBe('<p>\u00A0 a \u00A0</p>');
+  expect(await minify('<p> \n a \n </p>', { collapseWhitespace: true, preserveLineBreaks: true })).toBe('<p>\na\n</p>');
+  // The URLs in CSS are what is between the quotes, or the parentheses without the white space
+  const urls = [];
+  await minify('<style>a{background:url( "https://example.com/a.png" )}b{background:url( \'c.png\')}i{background:url(  d.png  )}</style>', {
+    minifyCSS: true,
+    minifyURLs: function (url) {
+      urls.push(url);
+      return url;
+    }
+  });
+  expect(urls).toEqual(['https://example.com/a.png', 'c.png', 'd.png']);
+  expect(await minify('<link rel="stylesheet" media="screen  and (min-width: 100px)">', { minifyCSS: true }))
+    .toBe('<link rel="stylesheet" media="screen and (min-width:100px)">');
+  expect(await minify('<script><!--\nalert(1)\n  -->  </script>', { minifyJS: true })).toBe('<script>alert(1)</script>');
+  // Custom fragments keep the white space around them
+  expect(await minify('<p>a  <% a %>\n<% b %><? c ?>  b</p>')).toBe('<p>a  <% a %>\n<% b %><? c ?>  b</p>');
+  expect(await minify('<p>a<%<% b %></p>')).toBe('<p>a<%<% b %></p>');
+});
+
 // Template and ignore markers in untrusted text (GHSA-xwg2-h89f-j6f4)
 const untrustedMarkers = (function () {
   const allOptions = { collapseWhitespace: true, decodeEntities: true, minifyCSS: true, minifyJS: true, processScripts: ['text/html'], removeAttributeQuotes: true, removeComments: true, sortAttributes: true };
